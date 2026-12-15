@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""movienator - a keyboard-driven movie tracker for your terminal.
+
+Three panes (library / movies / details), single-key shortcuts, TMDB search.
+SQLite for storage, curses for the UI. Python standard library only.
+
+    movienator            open the app (press ? for keys)
+    movienator --db FILE  use another database file
+"""
+import argparse
+import curses
+import json
+import os
+import re
+import sqlite3
+import sys
+import textwrap
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date
+from pathlib import Path
+
+os.environ.setdefault("ESCDELAY", "25")  # snappy Esc key
+
+# ───────────────────────────── config ─────────────────────────────
+
+APP = "movienator"
+VERSION = "0.1.0"
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP / "config.json"
+DB_FILE = Path(os.environ.get("MOVIENATOR_DB") or
+               Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / APP / "movienator.db")
+TMDB_URL = "https://api.themoviedb.org/3"
+
+STATUSES = ("pending", "watching", "completed")
+ICONS = {"pending": "○", "watching": "◐", "completed": "●"}
+FILTERS = [("all", "All", "◆"), ("pending", "Pending", "○"),
+           ("watching", "Watching", "◐"), ("completed", "Completed", "●")]
+
+THEMES = {  # accent, pending, watching, completed
+    "ocean":  (curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_MAGENTA, curses.COLOR_GREEN),
+    "forest": (curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_CYAN, curses.COLOR_GREEN),
+    "sunset": (curses.COLOR_MAGENTA, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_GREEN),
+    "mono":   (curses.COLOR_WHITE,) * 4,
+}
+
+HINTS = [("/", "search"), ("p w c", "status"), ("r", "rate"),
+         ("n", "note"), ("f", "filter"), ("d", "delete"), ("t", "theme"), ("?", "help"), ("q", "quit")]
+MODAL_HINTS = [("enter", "add"), ("c", "add as completed"), ("j/k", "move"), ("esc", "close")]
+
+HELP = [
+    ("Move",    "j k ↑ ↓  move     g G  top / bottom     ctrl-d ctrl-u  page"),
+    ("Panes",   "h l tab  switch pane     1-4  filter     enter  details"),
+    ("Library", "/  search TMDB     f  filter text     esc  clear"),
+    ("Status",  "p  pending     w  watching     c  completed"),
+    ("Edit",    "r  rate 1-10 (decimals ok, 6.3)     n  note     d  delete"),
+    ("App",     "t  theme     @  TMDB key     ?  help     q  quit"),
+]
+
+
+def read_config():
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_config(**kv):
+    cfg = read_config()
+    cfg.update(kv)
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg))
+    CONFIG_FILE.chmod(0o600)
+
+
+def load_key():
+    return (os.environ.get("TMDB_API_KEY") or read_config().get("tmdb_key") or "").strip() or None
+
+
+# ───────────────────────────── storage ─────────────────────────────
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS movies (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    tmdb_id    INTEGER UNIQUE,
+    title      TEXT NOT NULL,
+    year       TEXT,
+    overview   TEXT,
+    tmdb_score REAL,
+    status     TEXT NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending','watching','completed')),
+    my_rating  REAL CHECK (my_rating BETWEEN 1 AND 10),
+    note       TEXT,
+    added_at   TEXT NOT NULL,
+    watched_at TEXT
+);
+"""
+
+
+class Store:
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+
+    def add(self, title, year=None, overview=None, score=None, tmdb_id=None, status="pending"):
+        today = date.today().isoformat()
+        self.db.execute(
+            "INSERT INTO movies (tmdb_id,title,year,overview,tmdb_score,status,added_at,watched_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (tmdb_id, title, year, overview, score, status, today, today if status == "completed" else None))
+        self.db.commit()
+
+    def list(self, status=None, text=None):
+        sql, args = "SELECT * FROM movies WHERE 1=1", []
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        if text:
+            sql += " AND title LIKE ?"
+            args.append(f"%{text}%")
+        return self.db.execute(sql + " ORDER BY id DESC", args).fetchall()
+
+    def set_status(self, movie_id, status):
+        watched = date.today().isoformat() if status == "completed" else None
+        self.update(movie_id, status=status, watched_at=watched)
+
+    def update(self, movie_id, **fields):
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.db.execute(f"UPDATE movies SET {cols} WHERE id=?", (*fields.values(), movie_id))
+        self.db.commit()
+
+    def remove(self, movie_id):
+        self.db.execute("DELETE FROM movies WHERE id=?", (movie_id,))
+        self.db.commit()
+
+    def counts(self):
+        rows = self.db.execute("SELECT status, COUNT(*) n FROM movies GROUP BY status").fetchall()
+        return {r["status"]: r["n"] for r in rows}
+
+    def avg_rating(self):
+        return self.db.execute("SELECT AVG(my_rating) FROM movies").fetchone()[0]
+
+
+# ───────────────────────────── tmdb ─────────────────────────────
+
+class TmdbError(Exception):
+    pass
+
+
+def tmdb_search(query, limit=10):
+    key = load_key()
+    if not key:
+        raise TmdbError("No TMDB key. Press @ to set it")
+    params = {"query": query, "include_adult": "false"}
+    headers = {"Accept": "application/json"}
+    if len(key) > 40:                       # v4 read-access token
+        headers["Authorization"] = f"Bearer {key}"
+    else:                                   # v3 api key
+        params["api_key"] = key
+    url = f"{TMDB_URL}/search/movie?{urllib.parse.urlencode(params)}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as r:
+            results = json.load(r).get("results", [])
+    except urllib.error.HTTPError as e:
+        raise TmdbError("TMDB rejected your key. Press @ to change it" if e.code == 401
+                        else f"TMDB error {e.code}")
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        raise TmdbError("Could not reach TMDB")
+    return [{"tmdb_id": m["id"],
+             "title": m.get("title") or "Untitled",
+             "year": (m.get("release_date") or "")[:4] or None,
+             "overview": m.get("overview") or "",
+             "score": round(m["vote_average"], 1) if m.get("vote_average") else None}
+            for m in results[:limit]]
+
+
+# ───────────────────────────── drawing helpers ─────────────────────────────
+
+def fmt_rating(r):
+    return f"{r:g}"  # 9.0 -> "9", 6.3 -> "6.3"
+
+
+def fit(text, width):
+    text = text or ""
+    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+
+
+def put(scr, y, x, text, attr=0, width=None):
+    """addstr that never raises and never overflows the screen."""
+    h, w = scr.getmaxyx()
+    if y < 0 or y >= h or x < 0 or x >= w:
+        return
+    limit = w - x if width is None else min(width, w - x)
+    if limit <= 0:
+        return
+    try:
+        scr.addstr(y, x, str(text)[:limit], attr)
+    except curses.error:
+        pass
+
+
+def box(scr, y, x, h, w, title="", attr=0, title_attr=0, fill=False):
+    if h < 2 or w < 2:
+        return
+    put(scr, y, x, "╭" + "─" * (w - 2) + "╮", attr)
+    for i in range(1, h - 1):
+        put(scr, y + i, x, "│" + (" " * (w - 2) if fill else ""), attr)
+        put(scr, y + i, x + w - 1, "│", attr)
+    put(scr, y + h - 1, x, "╰" + "─" * (w - 2) + "╯", attr)
+    if title:
+        put(scr, y, x + 2, title, title_attr or attr, w - 4)
+
+
+# ───────────────────────────── app ─────────────────────────────
+
+class App:
+    def __init__(self, scr, store):
+        self.scr, self.store = scr, store
+        self.filter, self.text = "all", ""
+        self.focus, self.sel, self.top, self.page = "list", 0, 0, 10
+        self.rows, self.msg = [], ""
+        self.sw = self.dw = 0
+        self.theme = read_config().get("theme", "ocean")
+        if self.theme not in THEMES:
+            self.theme = "ocean"
+        curses.curs_set(0)
+        self.apply_theme()
+
+    # ── theme ──
+    def apply_theme(self):
+        if curses.has_colors():
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            for i, color in enumerate(THEMES[self.theme], 1):
+                curses.init_pair(i, color, bg)
+            cp = curses.color_pair
+        else:
+            cp = lambda n: 0
+        self.A = {"accent": cp(1) | curses.A_BOLD, "pending": cp(2), "watching": cp(3),
+                  "completed": cp(4), "muted": curses.A_DIM, "sel": cp(1) | curses.A_REVERSE,
+                  "bold": curses.A_BOLD}
+
+    # ── data ──
+    def refresh_rows(self):
+        self.rows = self.store.list(None if self.filter == "all" else self.filter, self.text or None)
+        self.sel = max(0, min(self.sel, len(self.rows) - 1))
+
+    def current(self):
+        return self.rows[self.sel] if self.rows else None
+
+    # ── main loop ──
+    def run(self):
+        while True:
+            self.refresh_rows()
+            self.draw()
+            k = self.scr.get_wch()
+            self.msg = ""
+            if self.on_key(k) == "quit":
+                return
+
+    def on_key(self, k):
+        if k == curses.KEY_RESIZE:
+            return
+        if k == "q":
+            return "quit"
+        m = self.current()
+        side = self.focus == "side" and self.sw
+        if k in ("j", curses.KEY_DOWN):
+            self.step(1, side)
+        elif k in ("k", curses.KEY_UP):
+            self.step(-1, side)
+        elif k in ("h", curses.KEY_LEFT):
+            self.focus = "side" if self.sw else "list"
+        elif k in ("l", curses.KEY_RIGHT):
+            self.focus = "list"
+        elif k == "\t":
+            self.focus = "list" if side else ("side" if self.sw else "list")
+        elif k in ("\n", "\r", curses.KEY_ENTER):
+            if side:
+                self.focus = "list"
+            elif m and not self.dw:
+                self.details_modal(m)
+        elif k == "g":
+            self.sel = 0
+        elif k == "G":
+            self.sel = max(0, len(self.rows) - 1)
+        elif k in ("\x04", curses.KEY_NPAGE):
+            self.sel = min(max(0, len(self.rows) - 1), self.sel + self.page // 2)
+        elif k in ("\x15", curses.KEY_PPAGE):
+            self.sel = max(0, self.sel - self.page // 2)
+        elif isinstance(k, str) and k in "1234":
+            self.filter = FILTERS[int(k) - 1][0]
+            self.sel = self.top = 0
+        elif k == "/":
+            self.search()
+        elif k == "f":
+            text = self.ask("Filter", self.text)
+            if text is not None:
+                self.text, self.sel = text, 0
+        elif k == "\x1b":
+            self.text = ""
+        elif k == "@":
+            self.set_key()
+        elif k == "t":
+            names = list(THEMES)
+            self.theme = names[(names.index(self.theme) + 1) % len(names)]
+            self.apply_theme()
+            write_config(theme=self.theme)
+            self.msg = f"Theme: {self.theme}"
+        elif k == "?":
+            self.help()
+        elif m:
+            self.movie_action(k, m)
+
+    def step(self, d, side):
+        if side:
+            keys = [f[0] for f in FILTERS]
+            self.filter = keys[(keys.index(self.filter) + d) % len(keys)]
+            self.sel = self.top = 0
+        else:
+            self.sel = max(0, min(len(self.rows) - 1, self.sel + d))
+
+    # ── actions on the selected movie ──
+    def movie_action(self, k, m):
+        if k == "p":
+            self.set_status(m, "pending")
+        elif k == "w":
+            self.set_status(m, "watching")
+        elif k == "c":
+            self.set_status(m, "completed")
+        elif k == "r":
+            v = self.ask(f"Rate {fit(m['title'], 26)} 1-10, e.g. 6.3 (0 clears)")
+            if v:
+                try:
+                    n = round(float(v.replace(",", ".")), 1)
+                except ValueError:
+                    n = -1
+                if n == 0 or 1 <= n <= 10:
+                    self.store.update(m["id"], my_rating=n or None)
+                else:
+                    self.msg = "Enter a number from 1 to 10 (0 clears)"
+        elif k == "n":
+            v = self.ask("Note", m["note"] or "")
+            if v is not None:
+                self.store.update(m["id"], note=v or None)
+        elif k == "d":
+            if self.confirm(f'Delete "{fit(m["title"], 40)}"?'):
+                self.store.remove(m["id"])
+                self.msg = "Deleted"
+
+    def set_status(self, m, status):
+        self.store.set_status(m["id"], status)
+        self.msg = f'"{fit(m["title"], 40)}" → {status}'
+
+    def set_key(self):
+        v = self.ask("TMDB API key (v3 key or v4 token)")
+        if v:
+            write_config(tmdb_key=v)
+            self.msg = "TMDB key saved"
+        return bool(v)
+
+    # ── search overlay ──
+    def search(self):
+        if not load_key() and not self.set_key():
+            return
+        q = self.ask("Search TMDB")
+        if not q:
+            return
+        self.msg = "Searching…"
+        self.draw()
+        try:
+            results = tmdb_search(q)
+        except TmdbError as e:
+            self.msg = str(e)
+            return
+        self.msg = ""
+        if results:
+            self.results_modal(q, results)
+        else:
+            self.msg = f'No results for "{q}"'
+
+    def results_modal(self, q, results):
+        sel = 0
+        have = {r["tmdb_id"] for r in self.store.list()}
+        while True:
+            self.refresh_rows()
+            self.draw()
+            h, w = self.scr.getmaxyx()
+            mw, mh = min(w - 4, 88), min(h - 4, len(results) + 7)
+            my, mx, iw = (h - mh) // 2, (w - mw) // 2, mw - 2
+            box(self.scr, my, mx, mh, mw, f' "{fit(q, 30)}" ', self.A["accent"], fill=True)
+            n = max(1, mh - 7)
+            top = max(0, min(sel - n // 2, len(results) - n))
+            for i, r in enumerate(results[top:top + n]):
+                idx = top + i
+                mark = "✓" if r["tmdb_id"] in have else " "
+                score = f"{r['score']:.1f}" if r["score"] else "–"
+                line = f" {mark} {fit(r['title'], iw - 14):<{iw - 14}} {r['year'] or '–':>4} {score:>4} "
+                put(self.scr, my + 1 + i, mx + 1, line.ljust(iw),
+                    self.A["sel"] if idx == sel else 0, iw)
+            for i, text in enumerate(textwrap.wrap(results[sel]["overview"] or "No overview.", iw - 2)[:max(0, mh - 3 - n)]):
+                put(self.scr, my + 2 + n + i, mx + 2, text, self.A["muted"], iw - 2)
+            self.draw_footer(MODAL_HINTS)
+            self.scr.refresh()
+
+            k = self.scr.get_wch()
+            self.msg = ""
+            if k in ("\x1b", "q"):
+                return
+            if k in ("j", curses.KEY_DOWN):
+                sel = min(len(results) - 1, sel + 1)
+            elif k in ("k", curses.KEY_UP):
+                sel = max(0, sel - 1)
+            elif k in ("\n", "\r", curses.KEY_ENTER, "c"):
+                r, status = results[sel], "completed" if k == "c" else "pending"
+                try:
+                    self.store.add(r["title"], r["year"], r["overview"], r["score"], r["tmdb_id"], status)
+                    have.add(r["tmdb_id"])
+                    self.msg = f'Added "{fit(r["title"], 40)}" as {status}'
+                except sqlite3.IntegrityError:
+                    self.msg = "Already in your library"
+
+    # ── prompts ──
+    def ask(self, label, initial=""):
+        """One-line input in the footer. Returns text, or None if cancelled."""
+        buf = list(initial)
+        self.draw()
+        curses.curs_set(1)
+        try:
+            while True:
+                h, w = self.scr.getmaxyx()
+                prefix = f" {label}: "
+                avail = max(1, w - len(prefix) - 1)
+                shown = "".join(buf)[-avail:]
+                self.scr.move(h - 1, 0)
+                self.scr.clrtoeol()
+                put(self.scr, h - 1, 0, prefix, self.A["accent"])
+                put(self.scr, h - 1, len(prefix), shown)
+                self.scr.move(h - 1, min(w - 1, len(prefix) + len(shown)))
+                self.scr.refresh()
+                k = self.scr.get_wch()
+                if k in ("\n", "\r", curses.KEY_ENTER):
+                    return "".join(buf).strip()
+                if k == "\x1b":
+                    return None
+                if k in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    if buf:
+                        buf.pop()
+                elif k == "\x15":
+                    buf.clear()
+                elif k == curses.KEY_RESIZE:
+                    self.draw()
+                elif isinstance(k, str) and k.isprintable():
+                    buf.append(k)
+        finally:
+            curses.curs_set(0)
+
+    def confirm(self, label):
+        h, w = self.scr.getmaxyx()
+        self.scr.move(h - 1, 0)
+        self.scr.clrtoeol()
+        put(self.scr, h - 1, 1, f"{label} ", self.A["accent"])
+        put(self.scr, h - 1, len(label) + 2, "(y/N)", self.A["muted"])
+        self.scr.refresh()
+        return self.scr.get_wch() in ("y", "Y")
+
+    # ── overlays ──
+    def help(self):
+        h, w = self.scr.getmaxyx()
+        mw, mh = min(w - 4, 84), min(h - 2, len(HELP) + 4)
+        my, mx = (h - mh) // 2, (w - mw) // 2
+        box(self.scr, my, mx, mh, mw, " Keys ", self.A["accent"], fill=True)
+        for i, (head, line) in enumerate(HELP[:mh - 4]):
+            put(self.scr, my + 2 + i, mx + 2, f"{head:<10}", self.A["accent"])
+            put(self.scr, my + 2 + i, mx + 12, line, 0, mw - 14)
+        self.scr.refresh()
+        self.scr.get_wch()
+
+    def details_modal(self, m):
+        h, w = self.scr.getmaxyx()
+        mw, mh = min(w - 4, 70), h - 4
+        my, mx = 2, (w - mw) // 2
+        box(self.scr, my, mx, mh, mw, " Details ", self.A["accent"], fill=True)
+        self.draw_detail_lines(m, my + 1, mx + 2, mh - 2, mw - 4)
+        self.scr.refresh()
+        self.scr.get_wch()
+
+    # ── screen ──
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 10 or w < 44:
+            put(scr, 0, 0, "Terminal too small", self.A["accent"])
+            scr.refresh()
+            return
+        self.sw = 16 if w >= 70 else 0
+        self.dw = 36 if w >= 104 else 0
+        if not self.sw:
+            self.focus = "list"
+        lw = w - self.sw - self.dw
+        self.draw_header(w)
+        if self.sw:
+            self.draw_sidebar(1, 0, h - 2, self.sw)
+        self.draw_list(1, self.sw, h - 2, lw)
+        if self.dw:
+            self.draw_details(1, self.sw + lw, h - 2, self.dw)
+        self.draw_footer()
+        scr.refresh()
+
+    def draw_header(self, w):
+        label = next(f[1] for f in FILTERS if f[0] == self.filter)
+        badge = f" {APP} "
+        put(self.scr, 0, 1, badge, self.A["sel"])
+        left = f" ▸ {label}" + (f'   filter: "{self.text}"' if self.text else "")
+        put(self.scr, 0, 1 + len(badge), left, self.A["bold"])
+        counts, x = self.store.counts(), w - len(self.theme) - 2
+        put(self.scr, 0, x, self.theme, self.A["muted"])
+        for s in reversed(STATUSES):
+            seg = f"{ICONS[s]} {counts.get(s, 0)}  "
+            x -= len(seg) + 1
+            put(self.scr, 0, x, seg, self.A[s])
+
+    def draw_sidebar(self, y, x, h, w):
+        focused = self.focus == "side"
+        box(self.scr, y, x, h, w, " Library ", self.A["accent"] if focused else self.A["muted"],
+            self.A["accent"])
+        counts = self.store.counts()
+        total = sum(counts.values())
+        for i, (key, label, icon) in enumerate(FILTERS):
+            n = total if key == "all" else counts.get(key, 0)
+            line = f" {icon} {label:<9}{n:>3} "
+            if key == self.filter:
+                attr = self.A["sel"] if focused else self.A["accent"]
+            else:
+                attr = self.A.get(key, 0)
+            put(self.scr, y + 1 + i, x + 1, line.ljust(w - 2), attr, w - 2)
+        avg = self.store.avg_rating()
+        if avg:
+            put(self.scr, y + 6, x + 2, f"avg ★ {avg:.1f}", self.A["muted"], w - 3)
+
+    def draw_list(self, y, x, h, w):
+        focused = self.focus == "list" or not self.sw
+        label = next(f[1] for f in FILTERS if f[0] == self.filter)
+        box(self.scr, y, x, h, w, f" {label} ({len(self.rows)}) ",
+            self.A["accent"] if focused else self.A["muted"], self.A["accent"])
+        iw, rows_h = w - 2, h - 3
+        self.page = max(1, rows_h)
+        tw = iw - 3 - 16
+        put(self.scr, y + 1, x + 1, f"   {'TITLE':<{tw}} {'YEAR':>4} {'TMDB':>4} {'MINE':>5} ",
+            self.A["muted"], iw)
+        if not self.rows:
+            put(self.scr, y + 3, x + 3, "Nothing here yet.", self.A["muted"], iw - 3)
+            put(self.scr, y + 4, x + 3, "Press / to search TMDB and add a movie.", self.A["muted"], iw - 3)
+            return
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + rows_h:
+            self.top = self.sel - rows_h + 1
+        for i, m in enumerate(self.rows[self.top:self.top + rows_h]):
+            score = f"{m['tmdb_score']:.1f}" if m["tmdb_score"] else "–"
+            mine = fmt_rating(m["my_rating"]) if m["my_rating"] else "–"
+            line = f" {ICONS[m['status']]} {fit(m['title'], tw):<{tw}} {m['year'] or '–':>4} {score:>4} {mine:>5} "
+            if self.top + i == self.sel:
+                attr = self.A["sel"] if focused else self.A["bold"] | self.A[m["status"]]
+                put(self.scr, y + 2 + i, x + 1, line.ljust(iw), attr, iw)
+            else:
+                put(self.scr, y + 2 + i, x + 1, line, 0, iw)
+                put(self.scr, y + 2 + i, x + 2, ICONS[m["status"]], self.A[m["status"]])
+
+    def draw_details(self, y, x, h, w):
+        box(self.scr, y, x, h, w, " Details ", self.A["muted"], self.A["accent"])
+        m = self.current()
+        if m:
+            self.draw_detail_lines(m, y + 1, x + 2, h - 2, w - 4)
+
+    def draw_detail_lines(self, m, y, x, h, w):
+        lines = [(l, self.A["accent"]) for l in textwrap.wrap(m["title"], w)]
+        lines.append((f"{m['year'] or '?'} · {ICONS[m['status']]} {m['status']}", self.A[m["status"]]))
+        bits = []
+        if m["my_rating"]:
+            bits.append(f"★ mine {fmt_rating(m['my_rating'])}/10")
+        if m["tmdb_score"]:
+            bits.append(f"TMDB {m['tmdb_score']}")
+        if bits:
+            lines.append((" · ".join(bits), 0))
+        dates = f"added {m['added_at']}" + (f" · watched {m['watched_at']}" if m["watched_at"] else "")
+        lines += [(l, self.A["muted"]) for l in textwrap.wrap(dates, w)]
+        if m["overview"]:
+            lines += [("", 0)] + [(l, 0) for l in textwrap.wrap(m["overview"], w)]
+        if m["note"]:
+            lines += [("", 0), ("note", self.A["accent"])] + [(l, 0) for l in textwrap.wrap(m["note"], w)]
+        for i, (text, attr) in enumerate(lines[:h]):
+            put(self.scr, y + i, x, text, attr, w)
+
+    def draw_footer(self, hints=None):
+        h, w = self.scr.getmaxyx()
+        self.scr.move(h - 1, 0)
+        self.scr.clrtoeol()
+        if self.msg:
+            put(self.scr, h - 1, 1, self.msg, self.A["accent"], w - 2)
+            return
+        x = 1
+        for key, label in hints or HINTS:
+            if x + len(key) + len(label) + 3 > w:
+                break
+            put(self.scr, h - 1, x, key, self.A["accent"])
+            put(self.scr, h - 1, x + len(key) + 1, label, self.A["muted"])
+            x += len(key) + len(label) + 3
+
+
+# ───────────────────────────── entry ─────────────────────────────
+
+def main():
+    ap = argparse.ArgumentParser(prog=APP, description="Keyboard-driven movie tracker. Press ? inside for keys.")
+    ap.add_argument("--version", action="version", version=f"{APP} {VERSION}")
+    ap.add_argument("--db", type=Path, default=DB_FILE, help=f"database file (default: {DB_FILE})")
+    args = ap.parse_args()
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("movienator needs an interactive terminal.")
+    store = Store(args.db)
+    try:
+        curses.wrapper(lambda scr: App(scr, store).run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -6,7 +6,7 @@
 #   ./install.sh --uninstall  remove it (your movie data is kept)
 set -eu
 
-REPO="${MOVIENATOR_REPO:-YOUR_USERNAME/movienator}"
+REPO="${MOVIENATOR_REPO:-norbertvajko/movienator}"
 BRANCH="${MOVIENATOR_BRANCH:-main}"
 URL="https://raw.githubusercontent.com/$REPO/$BRANCH/movienator"
 NAME="movienator"
@@ -67,7 +67,6 @@ HERE="$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)"
 if [ -n "$HERE" ] && [ -f "$HERE/$NAME" ] && grep -q "$MARKER" "$HERE/$NAME" 2>/dev/null; then
   SRC="$HERE/$NAME"
 else
-  case "$REPO" in YOUR_USERNAME/*) die "Set your GitHub repo first:  MOVIENATOR_REPO=you/movienator sh install.sh" ;; esac
   TMP="$(mktemp)"
   say "Downloading from github.com/$REPO ..."
   if command -v curl >/dev/null 2>&1; then curl -fsSL "$URL" -o "$TMP" || die "Download failed: $URL"
