@@ -32,16 +32,8 @@ watched, all without touching the mouse.
 Needs **Python 3.8+** (with `curses`, which ships with Python on Linux and macOS).
 Works on Arch, Debian/Ubuntu, Fedora, openSUSE, Alpine, and others.
 
-**One line** (installs to `/usr/local/bin`, so `movienator` works in every terminal):
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/YOUR_USERNAME/movienator/main/install.sh | MOVIENATOR_REPO=YOUR_USERNAME/movienator sh
-```
-
-**Or clone it:**
-
-```sh
-git clone https://github.com/YOUR_USERNAME/movienator
+git clone https://github.com/norbertvajko/movienator
 cd movienator
 ./install.sh            # system-wide (sudo)
 ./install.sh --user     # just for you, no root (~/.local/bin)
