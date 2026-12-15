@@ -120,7 +120,8 @@ class Store:
         if text:
             sql += " AND title LIKE ?"
             args.append(f"%{text}%")
-        return self.db.execute(sql + " ORDER BY id DESC", args).fetchall()
+        return self.db.execute(
+            sql + " ORDER BY my_rating IS NULL, my_rating DESC, id DESC", args).fetchall()
 
     def set_status(self, movie_id, status):
         watched = date.today().isoformat() if status == "completed" else None
@@ -343,6 +344,8 @@ class App:
                     n = -1
                 if n == 0 or 1 <= n <= 10:
                     self.store.update(m["id"], my_rating=n or None)
+                    self.refresh_rows()
+                    self.sel = next((i for i, r in enumerate(self.rows) if r["id"] == m["id"]), self.sel)
                 else:
                     self.msg = "Enter a number from 1 to 10 (0 clears)"
         elif k == "n":
