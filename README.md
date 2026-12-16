@@ -24,7 +24,8 @@ watched, all without touching the mouse.
 - **Statuses**: pending, watching, completed
 - **Your own rating** from 1 to 10, decimals allowed (`6.3`), next to the TMDB score
 - **Watched date** as `DD/MM/YYYY`, or just `MM/YYYY` or the year when you don't remember exactly
-- **Rewatch history**: every rewatch is saved with its own date and shown as `↻2` in the list
+- **Rewatch history**: every rewatch is saved with its own date and shown as `↻2` in the list; open the full history to fix or delete any entry
+- **13 sort orders**: best or lowest rated, recently added or watched, title, release year, TMDB score, most rewatched
 - **Notes** on any movie, **live text filter**, **4 themes**
 - **Lightweight**: one Python file, standard library only, data in a single SQLite file
 - Adapts to small terminals (panes hide automatically)
@@ -79,6 +80,8 @@ v3 API key and the v4 read-access token work.
 | `p` `w` `c` | Mark pending / watching / completed |
 | `e` | Edit everything: status, rating, watched date, note |
 | `R` | Add a rewatch (with its own date; empty = today) |
+| `H` | Full rewatch history: add, edit a date, delete a mistake |
+| `s` | Sort picker (13 ways, remembered between runs) |
 | `r` | Rate 1-10 (decimals ok; `0` clears) |
 | `n` | Edit note |
 | `d` | Delete (asks for confirmation) |

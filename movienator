@@ -44,17 +44,37 @@ THEMES = {  # accent, pending, watching, completed
     "mono":   (curses.COLOR_WHITE,) * 4,
 }
 
-HINTS = [("/", "search"), ("p w c", "status"), ("e", "edit"), ("R", "rewatch"), ("r", "rate"),
+HINTS = [("/", "search"), ("s", "sort"), ("p w c", "status"), ("e", "edit"), ("R", "rewatch"), ("H", "history"), ("r", "rate"),
          ("n", "note"), ("f", "filter"), ("d", "delete"), ("t", "theme"), ("?", "help"), ("q", "quit")]
+SORTS = [  # key, label, ORDER BY (unset values always go last)
+    ("best",        "Best rated (mine)",       "my_rating IS NULL, my_rating DESC, id DESC"),
+    ("worst",       "Lowest rated (mine)",     "my_rating IS NULL, my_rating ASC, id DESC"),
+    ("added_new",   "Recently added",          "id DESC"),
+    ("added_old",   "Oldest added",            "id ASC"),
+    ("watched_new", "Recently watched",        "watched_at IS NULL, watched_at DESC, id DESC"),
+    ("watched_old", "Watched longest ago",     "watched_at IS NULL, watched_at ASC, id DESC"),
+    ("title_az",    "Title A to Z",            "title COLLATE NOCASE ASC"),
+    ("title_za",    "Title Z to A",            "title COLLATE NOCASE DESC"),
+    ("year_new",    "Release year, newest",    "year IS NULL, year DESC, id DESC"),
+    ("year_old",    "Release year, oldest",    "year IS NULL, year ASC, id DESC"),
+    ("tmdb_high",   "TMDB score, highest",     "tmdb_score IS NULL, tmdb_score DESC, id DESC"),
+    ("tmdb_low",    "TMDB score, lowest",      "tmdb_score IS NULL, tmdb_score ASC, id DESC"),
+    ("rewatched",   "Most rewatched",          "rewatch_count DESC, id DESC"),
+]
+BAD_DATE = "Use DD/MM/YYYY, MM/YYYY or a year (not in the future)"
+
+SORT_HINTS = [("j/k", "move"), ("enter", "choose"), ("esc", "cancel")]
+HIST_HINTS = [("j/k", "move"), ("a", "add"), ("e", "edit date"), ("x", "delete"), ("esc", "back")]
 EDIT_HINTS = [("j/k", "move"), ("enter", "edit"), ("←/→", "status"), ("x", "clear"), ("esc", "close")]
 MODAL_HINTS = [("enter", "add"), ("c", "add as completed"), ("j/k", "move"), ("esc", "close")]
 
 HELP = [
     ("Move",    "j k ↑ ↓  move     g G  top / bottom     ctrl-d ctrl-u  page"),
     ("Panes",   "h l tab  switch pane     1-4  filter     enter  details"),
-    ("Library", "/  search TMDB     f  filter text     esc  clear"),
+    ("Library", "/  search TMDB     s  sort     f  filter text     esc  clear"),
     ("Status",  "p  pending     w  watching     c  completed"),
-    ("Edit",    "e  edit all     R  add rewatch     r  rate (6.3 ok)     n  note     d  delete"),
+    ("Edit",    "e  edit all     r  rate (6.3 ok)     n  note     d  delete"),
+    ("Rewatch", "R  add a rewatch     H  full history (fix dates, delete)"),
     ("App",     "t  theme     @  TMDB key     ?  help     q  quit"),
 ]
 
@@ -119,7 +139,7 @@ class Store:
             (tmdb_id, title, year, overview, score, status, today, today if status == "completed" else None))
         self.db.commit()
 
-    def list(self, status=None, text=None):
+    def list(self, status=None, text=None, sort="best"):
         sql, args = ("SELECT *, (SELECT COUNT(*) FROM rewatches WHERE movie_id=movies.id) AS rewatch_count"
                      " FROM movies WHERE 1=1"), []
         if status:
@@ -128,8 +148,8 @@ class Store:
         if text:
             sql += " AND title LIKE ?"
             args.append(f"%{text}%")
-        return self.db.execute(
-            sql + " ORDER BY my_rating IS NULL, my_rating DESC, id DESC", args).fetchall()
+        order = next((o for k, _, o in SORTS if k == sort), SORTS[0][2])   # from our own table only
+        return self.db.execute(f"{sql} ORDER BY {order}", args).fetchall()
 
     def get(self, movie_id):
         return self.db.execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
@@ -154,14 +174,13 @@ class Store:
         self.db.execute("INSERT INTO rewatches (movie_id, watched_at) VALUES (?,?)", (movie_id, watched_at))
         self.db.commit()
 
-    def remove_last_rewatch(self, movie_id):
-        """Delete the most recent rewatch, return its date (or None)."""
-        row = self.db.execute("SELECT id, watched_at FROM rewatches WHERE movie_id=?"
-                              " ORDER BY watched_at DESC, id DESC LIMIT 1", (movie_id,)).fetchone()
-        if row:
-            self.db.execute("DELETE FROM rewatches WHERE id=?", (row["id"],))
-            self.db.commit()
-        return row["watched_at"] if row else None
+    def update_rewatch(self, rewatch_id, watched_at):
+        self.db.execute("UPDATE rewatches SET watched_at=? WHERE id=?", (watched_at, rewatch_id))
+        self.db.commit()
+
+    def delete_rewatch(self, rewatch_id):
+        self.db.execute("DELETE FROM rewatches WHERE id=?", (rewatch_id,))
+        self.db.commit()
 
     def remove(self, movie_id):
         self.db.execute("DELETE FROM rewatches WHERE movie_id=?", (movie_id,))
@@ -309,6 +328,10 @@ class App:
         self.theme = read_config().get("theme", "ocean")
         if self.theme not in THEMES:
             self.theme = "ocean"
+        self.sort = read_config().get("sort", "best")
+        if self.sort not in [k for k, _, _ in SORTS]:
+            self.sort = "best"
+        self.hist_sel = 0
         curses.curs_set(0)
         self.apply_theme()
 
@@ -332,7 +355,7 @@ class App:
 
     # ── data ──
     def refresh_rows(self):
-        self.rows = self.store.list(None if self.filter == "all" else self.filter, self.text or None)
+        self.rows = self.store.list(None if self.filter == "all" else self.filter, self.text or None, self.sort)
         self.sel = max(0, min(self.sel, len(self.rows) - 1))
 
     def current(self):
@@ -383,6 +406,8 @@ class App:
             self.sel = self.top = 0
         elif k == "/":
             self.search()
+        elif k == "s":
+            self.sort_modal()
         elif k == "f":
             text = self.ask("Filter", self.text)
             if text is not None:
@@ -432,6 +457,8 @@ class App:
             self.edit_modal(m["id"])
         elif k == "R":
             self.add_rewatch(m)
+        elif k == "H":
+            self.history_modal(m["id"])
         elif k == "n":
             v = self.ask("Note", m["note"] or "")
             if v is not None:
@@ -513,6 +540,107 @@ class App:
                 except sqlite3.IntegrityError:
                     self.msg = "Already in your library"
 
+    def history_modal(self, mid):
+        prev = (self.overlay, self.hints)
+        self.hist_sel = 0
+        self.overlay, self.hints = (lambda: self.draw_history(mid)), HIST_HINTS
+        try:
+            while True:
+                m = self.store.get(mid)
+                if not m:
+                    return
+                rw = self.store.rewatches(mid)
+                self.hist_sel = max(0, min(self.hist_sel, len(rw) - 1))
+                self.refresh_rows()
+                self.select(mid)
+                self.draw()
+                k = self.scr.get_wch()
+                self.msg = ""
+                if k in ("\x1b", "q", "H"):
+                    return
+                if k in ("j", curses.KEY_DOWN):
+                    self.hist_sel = min(len(rw) - 1, self.hist_sel + 1)
+                elif k in ("k", curses.KEY_UP):
+                    self.hist_sel = max(0, self.hist_sel - 1)
+                elif k == "a":
+                    self.add_rewatch(m)
+                elif k in ("e", "\n", "\r", curses.KEY_ENTER) and rw:
+                    r = rw[self.hist_sel]
+                    v = self.ask("Rewatch date: DD/MM/YYYY, MM/YYYY or YYYY", fmt_date(r["watched_at"]))
+                    if v:
+                        d = parse_date(v)
+                        if d is False:
+                            self.msg = BAD_DATE
+                        else:
+                            self.store.update_rewatch(r["id"], d)
+                elif k in ("x", "d") and rw:
+                    r = rw[self.hist_sel]
+                    if self.confirm(f"Delete rewatch of {fmt_date(r['watched_at'])}?"):
+                        self.store.delete_rewatch(r["id"])
+                        self.msg = "Rewatch deleted"
+        finally:
+            self.overlay, self.hints = prev
+
+    def draw_history(self, mid):
+        m = self.store.get(mid)
+        if not m:
+            return
+        scr, A = self.scr, self.A
+        h, w = scr.getmaxyx()
+        rw = self.store.rewatches(mid)
+        mw = min(w - 4, 56)
+        mh = min(h - 4, max(7, len(rw) + 5))
+        n = max(1, mh - 5)
+        my, mx = (h - mh) // 2, (w - mw) // 2
+        box(scr, my, mx, mh, mw, f" Rewatch history · {fit(m['title'], mw - 30)} · {len(rw)}× ",
+            A["accent"], fill=True)
+        put(scr, my + 1, mx + 2, f"First watched   {fmt_date(m['watched_at']) or 'unknown'}", A["muted"], mw - 4)
+        if not rw:
+            put(scr, my + 3, mx + 2, "No rewatches yet. Press a to add one.", 0, mw - 4)
+            return
+        top = max(0, min(self.hist_sel - n // 2, len(rw) - n))
+        for i, r in enumerate(rw[top:top + n]):
+            idx = top + i
+            on = idx == self.hist_sel
+            row = f" {'▸' if on else ' '} {idx + 1:>2}   {fmt_date(r['watched_at'])}"
+            put(scr, my + 3 + i, mx + 1, row.ljust(mw - 2), A["sel"] if on else 0, mw - 2)
+
+    def sort_modal(self):
+        keys = [k for k, _, _ in SORTS]
+        sel = keys.index(self.sort)
+        while True:
+            self.draw()
+            scr, A = self.scr, self.A
+            h, w = scr.getmaxyx()
+            mw, mh = min(w - 4, 40), min(h - 2, len(SORTS) + 4)
+            n = max(1, mh - 4)
+            my, mx = (h - mh) // 2, (w - mw) // 2
+            box(scr, my, mx, mh, mw, " Sort by ", A["accent"], fill=True)
+            top = max(0, min(sel - n // 2, len(SORTS) - n))
+            for i, (key, label, _) in enumerate(SORTS[top:top + n]):
+                row = f" {'●' if key == self.sort else ' '} {label}"
+                put(scr, my + 2 + i, mx + 1, row.ljust(mw - 2), A["sel"] if top + i == sel else 0, mw - 2)
+            self.draw_footer(SORT_HINTS)
+            scr.refresh()
+            k = scr.get_wch()
+            self.msg = ""
+            if k in ("\x1b", "q", "s"):
+                return
+            if k in ("j", curses.KEY_DOWN):
+                sel = min(len(SORTS) - 1, sel + 1)
+            elif k in ("k", curses.KEY_UP):
+                sel = max(0, sel - 1)
+            elif k == "g":
+                sel = 0
+            elif k == "G":
+                sel = len(SORTS) - 1
+            elif k in ("\n", "\r", curses.KEY_ENTER):
+                self.sort = keys[sel]
+                write_config(sort=self.sort)
+                self.sel = self.top = 0
+                self.msg = f"Sorted by: {SORTS[sel][1]}"
+                return
+
     def add_rewatch(self, m):
         if m["status"] != "completed":
             self.msg = "Only completed movies can be rewatched (press c first)"
@@ -556,13 +684,9 @@ class App:
                     self.store.set_status(mid, STATUSES[(STATUSES.index(m["status"]) + d) % len(STATUSES)])
                 elif k in ("\n", "\r", curses.KEY_ENTER):
                     self.edit_field(m, self.edit_f)
-                elif k == "x" and self.edit_f:
-                    if self.edit_f == 3:
-                        d = self.store.remove_last_rewatch(mid)
-                        self.msg = f"Removed rewatch of {fmt_date(d)}" if d else "No rewatches to remove"
-                    else:
-                        col = {1: "my_rating", 2: "watched_at", 4: "note"}[self.edit_f]
-                        self.store.update(mid, **{col: None})
+                elif k == "x" and self.edit_f in (1, 2, 4):
+                    col = {1: "my_rating", 2: "watched_at", 4: "note"}[self.edit_f]
+                    self.store.update(mid, **{col: None})
         finally:
             self.overlay = self.hints = None
             self.refresh_rows()
@@ -596,7 +720,7 @@ class App:
                 self.msg = "Marked as completed"
             self.store.update(mid, **fields)
         elif f == 3:
-            self.add_rewatch(m)
+            self.history_modal(mid)
         elif f == 4:
             v = self.ask("Note", m["note"] or "")
             if v is not None:
@@ -766,7 +890,8 @@ class App:
     def draw_list(self, y, x, h, w):
         focused = self.focus == "list" or not self.sw
         label = next(f[1] for f in FILTERS if f[0] == self.filter)
-        box(self.scr, y, x, h, w, f" {label} ({len(self.rows)}) ",
+        sort_label = next(l for k, l, _ in SORTS if k == self.sort)
+        box(self.scr, y, x, h, w, f" {label} ({len(self.rows)}) · {sort_label} ",
             self.A["accent"] if focused else self.A["muted"], self.A["accent"])
         iw, rows_h = w - 2, h - 3
         self.page = max(1, rows_h)
