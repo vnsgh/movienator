@@ -503,7 +503,7 @@ class App:
             put(scr, 0, 0, "Terminal too small", self.A["accent"])
             scr.refresh()
             return
-        self.sw = 16 if w >= 70 else 0
+        self.sw = 20 if w >= 70 else 0
         self.dw = 36 if w >= 104 else 0
         if not self.sw:
             self.focus = "list"
@@ -538,7 +538,8 @@ class App:
         total = sum(counts.values())
         for i, (key, label, icon) in enumerate(FILTERS):
             n = total if key == "all" else counts.get(key, 0)
-            line = f" {icon} {label:<9}{n:>3} "
+            left = f" {icon} {label}"
+            line = left + str(n).rjust(max(1, w - 2 - len(left) - 1)) + " "
             if key == self.filter:
                 attr = self.A["sel"] if focused else self.A["accent"]
             else:
