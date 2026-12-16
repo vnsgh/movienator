@@ -18,7 +18,7 @@ import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 os.environ.setdefault("ESCDELAY", "25")  # snappy Esc key
@@ -44,8 +44,9 @@ THEMES = {  # accent, pending, watching, completed
     "mono":   (curses.COLOR_WHITE,) * 4,
 }
 
-HINTS = [("/", "search"), ("p w c", "status"), ("r", "rate"),
+HINTS = [("/", "search"), ("p w c", "status"), ("e", "edit"), ("R", "rewatch"), ("r", "rate"),
          ("n", "note"), ("f", "filter"), ("d", "delete"), ("t", "theme"), ("?", "help"), ("q", "quit")]
+EDIT_HINTS = [("j/k", "move"), ("enter", "edit"), ("←/→", "status"), ("x", "clear"), ("esc", "close")]
 MODAL_HINTS = [("enter", "add"), ("c", "add as completed"), ("j/k", "move"), ("esc", "close")]
 
 HELP = [
@@ -53,7 +54,7 @@ HELP = [
     ("Panes",   "h l tab  switch pane     1-4  filter     enter  details"),
     ("Library", "/  search TMDB     f  filter text     esc  clear"),
     ("Status",  "p  pending     w  watching     c  completed"),
-    ("Edit",    "r  rate 1-10 (decimals ok, 6.3)     n  note     d  delete"),
+    ("Edit",    "e  edit all     R  add rewatch     r  rate (6.3 ok)     n  note     d  delete"),
     ("App",     "t  theme     @  TMDB key     ?  help     q  quit"),
 ]
 
@@ -94,6 +95,12 @@ CREATE TABLE IF NOT EXISTS movies (
     added_at   TEXT NOT NULL,
     watched_at TEXT
 );
+CREATE TABLE IF NOT EXISTS rewatches (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    movie_id   INTEGER NOT NULL,
+    watched_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rewatches_movie ON rewatches (movie_id);
 """
 
 
@@ -113,7 +120,8 @@ class Store:
         self.db.commit()
 
     def list(self, status=None, text=None):
-        sql, args = "SELECT * FROM movies WHERE 1=1", []
+        sql, args = ("SELECT *, (SELECT COUNT(*) FROM rewatches WHERE movie_id=movies.id) AS rewatch_count"
+                     " FROM movies WHERE 1=1"), []
         if status:
             sql += " AND status=?"
             args.append(status)
@@ -123,8 +131,14 @@ class Store:
         return self.db.execute(
             sql + " ORDER BY my_rating IS NULL, my_rating DESC, id DESC", args).fetchall()
 
+    def get(self, movie_id):
+        return self.db.execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+
     def set_status(self, movie_id, status):
-        watched = date.today().isoformat() if status == "completed" else None
+        m = self.get(movie_id)
+        watched = None
+        if status == "completed":
+            watched = (m["watched_at"] if m else None) or date.today().isoformat()
         self.update(movie_id, status=status, watched_at=watched)
 
     def update(self, movie_id, **fields):
@@ -132,7 +146,25 @@ class Store:
         self.db.execute(f"UPDATE movies SET {cols} WHERE id=?", (*fields.values(), movie_id))
         self.db.commit()
 
+    def rewatches(self, movie_id):
+        return self.db.execute("SELECT * FROM rewatches WHERE movie_id=? ORDER BY watched_at, id",
+                               (movie_id,)).fetchall()
+
+    def add_rewatch(self, movie_id, watched_at):
+        self.db.execute("INSERT INTO rewatches (movie_id, watched_at) VALUES (?,?)", (movie_id, watched_at))
+        self.db.commit()
+
+    def remove_last_rewatch(self, movie_id):
+        """Delete the most recent rewatch, return its date (or None)."""
+        row = self.db.execute("SELECT id, watched_at FROM rewatches WHERE movie_id=?"
+                              " ORDER BY watched_at DESC, id DESC LIMIT 1", (movie_id,)).fetchone()
+        if row:
+            self.db.execute("DELETE FROM rewatches WHERE id=?", (row["id"],))
+            self.db.commit()
+        return row["watched_at"] if row else None
+
     def remove(self, movie_id):
+        self.db.execute("DELETE FROM rewatches WHERE movie_id=?", (movie_id,))
         self.db.execute("DELETE FROM movies WHERE id=?", (movie_id,))
         self.db.commit()
 
@@ -179,6 +211,55 @@ def tmdb_search(query, limit=10):
 
 # ───────────────────────────── drawing helpers ─────────────────────────────
 
+def parse_rating(v):
+    """'6,3' -> 6.3, '0' -> None (clear), invalid -> False."""
+    try:
+        n = round(float(v.replace(",", ".")), 1)
+    except ValueError:
+        return False
+    if n == 0:
+        return None
+    return n if 1 <= n <= 10 else False
+
+
+def parse_date(v):
+    """DD/MM/YYYY, MM/YYYY, YYYY, today or yesterday -> stored as ISO ('2019-03-14',
+    '2019-03', '2019'). Separators / . - all work. Invalid or future -> False."""
+    v, today = v.strip().lower(), date.today()
+    if v in ("today", "t"):
+        return today.isoformat()
+    if v in ("yesterday", "y"):
+        return (today - timedelta(days=1)).isoformat()
+    parts = re.split(r"[/.\-]", v)
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    m = d = None
+    if len(parts) == 1 and len(parts[0]) == 4:
+        y = nums[0]
+    elif len(parts) == 2 and len(parts[1]) == 4:
+        m, y = nums
+    elif len(parts) == 3 and len(parts[2]) == 4:
+        d, m, y = nums
+    elif len(parts) == 3 and len(parts[0]) == 4:      # ISO, still accepted
+        y, m, d = nums
+    else:
+        return False
+    try:
+        first = date(y, m or 1, d or 1)
+    except ValueError:
+        return False
+    if y < 1888 or first > today:
+        return False
+    return f"{y:04d}" + (f"-{m:02d}" if m else "") + (f"-{d:02d}" if d else "")
+
+
+def fmt_date(s):
+    """'2019-03-14' -> '14/03/2019', '2019-03' -> '03/2019', '2019' -> '2019'."""
+    return "/".join(reversed(s.split("-"))) if s else ""
+
+
 def fmt_rating(r):
     return f"{r:g}"  # 9.0 -> "9", 6.3 -> "6.3"
 
@@ -222,6 +303,8 @@ class App:
         self.filter, self.text = "all", ""
         self.focus, self.sel, self.top, self.page = "list", 0, 0, 10
         self.rows, self.msg = [], ""
+        self.overlay = self.hints = None
+        self.edit_f = 0
         self.sw = self.dw = 0
         self.theme = read_config().get("theme", "ocean")
         if self.theme not in THEMES:
@@ -338,16 +421,17 @@ class App:
         elif k == "r":
             v = self.ask(f"Rate {fit(m['title'], 26)} 1-10, e.g. 6.3 (0 clears)")
             if v:
-                try:
-                    n = round(float(v.replace(",", ".")), 1)
-                except ValueError:
-                    n = -1
-                if n == 0 or 1 <= n <= 10:
-                    self.store.update(m["id"], my_rating=n or None)
-                    self.refresh_rows()
-                    self.sel = next((i for i, r in enumerate(self.rows) if r["id"] == m["id"]), self.sel)
-                else:
+                n = parse_rating(v)
+                if n is False:
                     self.msg = "Enter a number from 1 to 10 (0 clears)"
+                else:
+                    self.store.update(m["id"], my_rating=n)
+                    self.refresh_rows()
+                    self.select(m["id"])
+        elif k == "e":
+            self.edit_modal(m["id"])
+        elif k == "R":
+            self.add_rewatch(m)
         elif k == "n":
             v = self.ask("Note", m["note"] or "")
             if v is not None:
@@ -428,6 +512,134 @@ class App:
                     self.msg = f'Added "{fit(r["title"], 40)}" as {status}'
                 except sqlite3.IntegrityError:
                     self.msg = "Already in your library"
+
+    def add_rewatch(self, m):
+        if m["status"] != "completed":
+            self.msg = "Only completed movies can be rewatched (press c first)"
+            return
+        v = self.ask("Rewatched on: DD/MM/YYYY, MM/YYYY, YYYY (empty = today)")
+        if v is None:
+            return
+        d = parse_date(v) if v else date.today().isoformat()
+        if d is False:
+            self.msg = "Use DD/MM/YYYY, MM/YYYY or a year (not in the future)"
+            return
+        self.store.add_rewatch(m["id"], d)
+        self.msg = f"Rewatch added ({fmt_date(d)})"
+
+    # ── edit screen ──
+    def select(self, movie_id):
+        self.sel = next((i for i, r in enumerate(self.rows) if r["id"] == movie_id), self.sel)
+
+    def edit_modal(self, mid):
+        self.edit_f = 0
+        self.overlay, self.hints = (lambda: self.draw_edit(mid)), EDIT_HINTS
+        try:
+            while True:
+                m = self.store.get(mid)
+                if not m:
+                    return
+                self.refresh_rows()
+                self.select(mid)
+                self.draw()
+                k = self.scr.get_wch()
+                self.msg = ""
+                if k in ("\x1b", "q", "e"):
+                    return
+                if k in ("j", curses.KEY_DOWN):
+                    self.edit_f = min(4, self.edit_f + 1)
+                elif k in ("k", curses.KEY_UP):
+                    self.edit_f = max(0, self.edit_f - 1)
+                elif self.edit_f == 0 and k in ("h", "l", curses.KEY_LEFT, curses.KEY_RIGHT,
+                                                "\n", "\r", curses.KEY_ENTER):
+                    d = -1 if k in ("h", curses.KEY_LEFT) else 1
+                    self.store.set_status(mid, STATUSES[(STATUSES.index(m["status"]) + d) % len(STATUSES)])
+                elif k in ("\n", "\r", curses.KEY_ENTER):
+                    self.edit_field(m, self.edit_f)
+                elif k == "x" and self.edit_f:
+                    if self.edit_f == 3:
+                        d = self.store.remove_last_rewatch(mid)
+                        self.msg = f"Removed rewatch of {fmt_date(d)}" if d else "No rewatches to remove"
+                    else:
+                        col = {1: "my_rating", 2: "watched_at", 4: "note"}[self.edit_f]
+                        self.store.update(mid, **{col: None})
+        finally:
+            self.overlay = self.hints = None
+            self.refresh_rows()
+            self.select(mid)
+
+    def edit_field(self, m, f):
+        mid = m["id"]
+        if f == 1:
+            v = self.ask("Rating 1-10, e.g. 6.3 (empty clears)", fmt_rating(m["my_rating"]) if m["my_rating"] else "")
+            if v is None:
+                return
+            n = parse_rating(v) if v else None
+            if n is False:
+                self.msg = "Enter a number from 1 to 10"
+            else:
+                self.store.update(mid, my_rating=n)
+        elif f == 2:
+            v = self.ask("Watched: DD/MM/YYYY, MM/YYYY, YYYY or today", fmt_date(m["watched_at"]))
+            if v is None:
+                return
+            if not v:
+                self.store.update(mid, watched_at=None)
+                return
+            d = parse_date(v)
+            if d is False:
+                self.msg = "Use DD/MM/YYYY, MM/YYYY or a year (not in the future)"
+                return
+            fields = {"watched_at": d}
+            if m["status"] != "completed":
+                fields["status"] = "completed"
+                self.msg = "Marked as completed"
+            self.store.update(mid, **fields)
+        elif f == 3:
+            self.add_rewatch(m)
+        elif f == 4:
+            v = self.ask("Note", m["note"] or "")
+            if v is not None:
+                self.store.update(mid, note=v or None)
+
+    def draw_edit(self, mid):
+        m = self.store.get(mid)
+        if not m:
+            return
+        scr, A = self.scr, self.A
+        h, w = scr.getmaxyx()
+        mw = min(w - 4, 66)
+        room = mw - 2 - 14 - 1
+        note = m["note"] or ""
+        rw = self.store.rewatches(mid)
+        extra = []
+        if rw:
+            extra += textwrap.wrap("Rewatched: " + ", ".join(fmt_date(r["watched_at"]) for r in rw), mw - 6)[:3]
+        if len(note) > room:
+            extra += textwrap.wrap("Note: " + note, mw - 6)[:5]
+        extra = extra[:max(0, h - 12)]
+        mh = min(h - 2, 10 + len(extra))
+        my, mx = (h - mh) // 2, (w - mw) // 2
+        title = f"{m['title']} ({m['year'] or '?'})"
+        box(scr, my, mx, mh, mw, f" Edit · {fit(title, mw - 12)} ", A["accent"], fill=True)
+        meta = " · ".join(b for b in (f"TMDB {m['tmdb_score']}" if m["tmdb_score"] else "",
+                                      f"added {fmt_date(m['added_at'])}") if b)
+        put(scr, my + 1, mx + 2, meta, A["muted"], mw - 4)
+        status = m["status"]
+        re_text = f"{len(rw)}×, last {fmt_date(rw[-1]['watched_at'])}" if rw else "–"
+        fields = [("Status", f"{ICONS[status]} {status}"),
+                  ("My rating", fmt_rating(m["my_rating"]) if m["my_rating"] else "–"),
+                  ("Watched on", fmt_date(m["watched_at"]) or "–"),
+                  ("Rewatched", re_text),
+                  ("Note", note.replace("\n", " ") or "–")]
+        for i, (label, val) in enumerate(fields):
+            y, on = my + 3 + i, i == self.edit_f
+            row = f" {'▸' if on else ' '} {label:<11}{fit(val, room)}"
+            put(scr, y, mx + 1, row.ljust(mw - 2), A["sel"] if on else 0, mw - 2)
+            if i == 0 and not on:
+                put(scr, y, mx + 15, fit(val, room), A[status])
+        for i, line in enumerate(extra):
+            put(scr, my + 9 + i, mx + 3, line, A["muted"], mw - 6)
 
     # ── prompts ──
     def ask(self, label, initial=""):
@@ -514,7 +726,9 @@ class App:
         self.draw_list(1, self.sw, h - 2, lw)
         if self.dw:
             self.draw_details(1, self.sw + lw, h - 2, self.dw)
-        self.draw_footer()
+        if self.overlay:
+            self.overlay()
+        self.draw_footer(self.hints)
         scr.refresh()
 
     def draw_header(self, w):
@@ -570,7 +784,9 @@ class App:
         for i, m in enumerate(self.rows[self.top:self.top + rows_h]):
             score = f"{m['tmdb_score']:.1f}" if m["tmdb_score"] else "–"
             mine = fmt_rating(m["my_rating"]) if m["my_rating"] else "–"
-            line = f" {ICONS[m['status']]} {fit(m['title'], tw):<{tw}} {m['year'] or '–':>4} {score:>4} {mine:>5} "
+            tag = f" ↻{m['rewatch_count']}" if m["rewatch_count"] else ""
+            name = fit(m["title"], tw - len(tag)) + tag
+            line = f" {ICONS[m['status']]} {name:<{tw}} {m['year'] or '–':>4} {score:>4} {mine:>5} "
             if self.top + i == self.sel:
                 attr = self.A["sel"] if focused else self.A["bold"] | self.A[m["status"]]
                 put(self.scr, y + 2 + i, x + 1, line.ljust(iw), attr, iw)
@@ -594,8 +810,12 @@ class App:
             bits.append(f"TMDB {m['tmdb_score']}")
         if bits:
             lines.append((" · ".join(bits), 0))
-        dates = f"added {m['added_at']}" + (f" · watched {m['watched_at']}" if m["watched_at"] else "")
+        dates = f"added {fmt_date(m['added_at'])}" + (f" · watched {fmt_date(m['watched_at'])}" if m["watched_at"] else "")
         lines += [(l, self.A["muted"]) for l in textwrap.wrap(dates, w)]
+        rw = self.store.rewatches(m["id"])
+        if rw:
+            lines += [(l, 0) for l in textwrap.wrap(
+                f"↻ rewatched {len(rw)}× · " + ", ".join(fmt_date(r["watched_at"]) for r in rw), w)]
         if m["overview"]:
             lines += [("", 0)] + [(l, 0) for l in textwrap.wrap(m["overview"], w)]
         if m["note"]:

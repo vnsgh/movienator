@@ -23,6 +23,8 @@ watched, all without touching the mouse.
 - **TMDB search** with one-key adding (`enter` = pending, `c` = already watched)
 - **Statuses**: pending, watching, completed
 - **Your own rating** from 1 to 10, decimals allowed (`6.3`), next to the TMDB score
+- **Watched date** as `DD/MM/YYYY`, or just `MM/YYYY` or the year when you don't remember exactly
+- **Rewatch history**: every rewatch is saved with its own date and shown as `↻2` in the list
 - **Notes** on any movie, **live text filter**, **4 themes**
 - **Lightweight**: one Python file, standard library only, data in a single SQLite file
 - Adapts to small terminals (panes hide automatically)
@@ -31,6 +33,14 @@ watched, all without touching the mouse.
 
 Needs **Python 3.8+** (with `curses`, which ships with Python on Linux and macOS).
 Works on Arch, Debian/Ubuntu, Fedora, openSUSE, Alpine, and others.
+
+**One line** (installs to `/usr/local/bin`, so `movienator` works in every terminal):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/norbertvajko/movienator/main/install.sh | sh
+```
+
+**Or clone it:**
 
 ```sh
 git clone https://github.com/norbertvajko/movienator
@@ -67,6 +77,8 @@ v3 API key and the v4 read-access token work.
 | `1` `2` `3` `4` | Filter: all, pending, watching, completed |
 | `/` | Search TMDB (`enter` add as pending, `c` add as completed, `esc` close) |
 | `p` `w` `c` | Mark pending / watching / completed |
+| `e` | Edit everything: status, rating, watched date, note |
+| `R` | Add a rewatch (with its own date; empty = today) |
 | `r` | Rate 1-10 (decimals ok; `0` clears) |
 | `n` | Edit note |
 | `d` | Delete (asks for confirmation) |
