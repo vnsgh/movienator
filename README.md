@@ -39,13 +39,13 @@ Works on Arch, Debian/Ubuntu, Fedora, openSUSE, Alpine, and others.
 **One line** (installs to `/usr/local/bin`, so `movienator` works in every terminal):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/norbertvajko/movienator/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/vnsgh/movienator/main/install.sh | sh
 ```
 
 **Or clone it:**
 
 ```sh
-git clone https://github.com/norbertvajko/movienator
+git clone https://github.com/vnsgh/movienator
 cd movienator
 ./install.sh            # system-wide (sudo)
 ./install.sh --user     # just for you, no root (~/.local/bin)
