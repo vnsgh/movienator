@@ -35,7 +35,8 @@ TMDB_URL = "https://api.themoviedb.org/3"
 STATUSES = ("pending", "watching", "completed")
 ICONS = {"pending": "○", "watching": "◐", "completed": "●"}
 FILTERS = [("all", "All", "◆"), ("pending", "Pending", "○"),
-           ("watching", "Watching", "◐"), ("completed", "Completed", "●")]
+           ("watching", "Watching", "◐"), ("completed", "Completed", "●"),
+           ("plan", "Rewatch plan", "↻")]
 
 THEMES = {  # accent, pending, watching, completed
     "ocean":  (curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_MAGENTA, curses.COLOR_GREEN),
@@ -44,7 +45,7 @@ THEMES = {  # accent, pending, watching, completed
     "mono":   (curses.COLOR_WHITE,) * 4,
 }
 
-HINTS = [("/", "search"), ("s", "sort"), ("p w c", "status"), ("e", "edit"), ("R", "rewatch"), ("H", "history"), ("r", "rate"),
+HINTS = [("/", "search"), ("s", "sort"), ("p w c", "status"), ("e", "edit"), ("R", "rewatch"), ("P", "plan"), ("H", "history"), ("r", "rate"),
          ("n", "note"), ("f", "filter"), ("d", "delete"), ("t", "theme"), ("?", "help"), ("q", "quit")]
 SORTS = [  # key, label, ORDER BY (unset values always go last)
     ("best",        "Best rated (mine)",       "my_rating IS NULL, my_rating DESC, id DESC"),
@@ -60,7 +61,9 @@ SORTS = [  # key, label, ORDER BY (unset values always go last)
     ("tmdb_high",   "TMDB score, highest",     "tmdb_score IS NULL, tmdb_score DESC, id DESC"),
     ("tmdb_low",    "TMDB score, lowest",      "tmdb_score IS NULL, tmdb_score ASC, id DESC"),
     ("rewatched",   "Most rewatched",          "rewatch_count DESC, id DESC"),
+    ("plan_soon",   "Rewatch plan, soonest",   "rewatch_plan IS NULL, rewatch_plan = 'someday', rewatch_plan ASC, id DESC"),
 ]
+BAD_PLAN = "Use DD/MM/YYYY, MM/YYYY, a year, or leave empty for someday"
 BAD_DATE = "Use DD/MM/YYYY, MM/YYYY or a year (not in the future)"
 
 SORT_HINTS = [("j/k", "move"), ("enter", "choose"), ("esc", "cancel")]
@@ -70,11 +73,11 @@ MODAL_HINTS = [("enter", "add"), ("c", "add as completed"), ("j/k", "move"), ("e
 
 HELP = [
     ("Move",    "j k ↑ ↓  move     g G  top / bottom     ctrl-d ctrl-u  page"),
-    ("Panes",   "h l tab  switch pane     1-4  filter     enter  details"),
+    ("Panes",   "h l tab  switch pane     1-5  filter     enter  details"),
     ("Library", "/  search TMDB     s  sort     f  filter text     esc  clear"),
     ("Status",  "p  pending     w  watching     c  completed"),
     ("Edit",    "e  edit all     r  rate (6.3 ok)     n  note     d  delete"),
-    ("Rewatch", "R  add a rewatch     H  full history (fix dates, delete)"),
+    ("Rewatch", "R  add a rewatch     P  plan one     H  history (edit, delete)"),
     ("App",     "t  theme     @  TMDB key     ?  help     q  quit"),
 ]
 
@@ -113,7 +116,8 @@ CREATE TABLE IF NOT EXISTS movies (
     my_rating  REAL CHECK (my_rating BETWEEN 1 AND 10),
     note       TEXT,
     added_at   TEXT NOT NULL,
-    watched_at TEXT
+    watched_at TEXT,
+    rewatch_plan TEXT
 );
 CREATE TABLE IF NOT EXISTS rewatches (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,6 +134,9 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if "rewatch_plan" not in {r[1] for r in self.db.execute("PRAGMA table_info(movies)")}:
+            self.db.execute("ALTER TABLE movies ADD COLUMN rewatch_plan TEXT")   # databases from older versions
+            self.db.commit()
 
     def add(self, title, year=None, overview=None, score=None, tmdb_id=None, status="pending"):
         today = date.today().isoformat()
@@ -139,7 +146,7 @@ class Store:
             (tmdb_id, title, year, overview, score, status, today, today if status == "completed" else None))
         self.db.commit()
 
-    def list(self, status=None, text=None, sort="best"):
+    def list(self, status=None, text=None, sort="best", planned=False):
         sql, args = ("SELECT *, (SELECT COUNT(*) FROM rewatches WHERE movie_id=movies.id) AS rewatch_count"
                      " FROM movies WHERE 1=1"), []
         if status:
@@ -148,6 +155,8 @@ class Store:
         if text:
             sql += " AND title LIKE ?"
             args.append(f"%{text}%")
+        if planned:
+            sql += " AND rewatch_plan IS NOT NULL"
         order = next((o for k, _, o in SORTS if k == sort), SORTS[0][2])   # from our own table only
         return self.db.execute(f"{sql} ORDER BY {order}", args).fetchall()
 
@@ -159,12 +168,18 @@ class Store:
         watched = None
         if status == "completed":
             watched = (m["watched_at"] if m else None) or date.today().isoformat()
-        self.update(movie_id, status=status, watched_at=watched)
+        fields = {"status": status, "watched_at": watched}
+        if status != "completed":
+            fields["rewatch_plan"] = None      # only completed movies can have a plan
+        self.update(movie_id, **fields)
 
     def update(self, movie_id, **fields):
         cols = ", ".join(f"{k}=?" for k in fields)
         self.db.execute(f"UPDATE movies SET {cols} WHERE id=?", (*fields.values(), movie_id))
         self.db.commit()
+
+    def plan_count(self):
+        return self.db.execute("SELECT COUNT(*) FROM movies WHERE rewatch_plan IS NOT NULL").fetchone()[0]
 
     def rewatches(self, movie_id):
         return self.db.execute("SELECT * FROM rewatches WHERE movie_id=? ORDER BY watched_at, id",
@@ -241,7 +256,7 @@ def parse_rating(v):
     return n if 1 <= n <= 10 else False
 
 
-def parse_date(v):
+def parse_date(v, future=False):
     """DD/MM/YYYY, MM/YYYY, YYYY, today or yesterday -> stored as ISO ('2019-03-14',
     '2019-03', '2019'). Separators / . - all work. Invalid or future -> False."""
     v, today = v.strip().lower(), date.today()
@@ -269,7 +284,7 @@ def parse_date(v):
         first = date(y, m or 1, d or 1)
     except ValueError:
         return False
-    if y < 1888 or first > today:
+    if y < 1888 or y > 2200 or (first > today and not future):
         return False
     return f"{y:04d}" + (f"-{m:02d}" if m else "") + (f"-{d:02d}" if d else "")
 
@@ -277,6 +292,18 @@ def parse_date(v):
 def fmt_date(s):
     """'2019-03-14' -> '14/03/2019', '2019-03' -> '03/2019', '2019' -> '2019'."""
     return "/".join(reversed(s.split("-"))) if s else ""
+
+
+def parse_plan(v):
+    """'' / 'someday' -> 'someday'; a date (future allowed) -> ISO; invalid -> False."""
+    v = v.strip().lower()
+    if v in ("", "s", "someday"):
+        return "someday"
+    return parse_date(v, future=True)
+
+
+def fmt_plan(v):
+    return "someday" if v == "someday" else (fmt_date(v) if v else "–")
 
 
 def fmt_rating(r):
@@ -355,7 +382,8 @@ class App:
 
     # ── data ──
     def refresh_rows(self):
-        self.rows = self.store.list(None if self.filter == "all" else self.filter, self.text or None, self.sort)
+        self.rows = self.store.list(self.filter if self.filter in STATUSES else None, self.text or None,
+                                    self.sort, planned=self.filter == "plan")
         self.sel = max(0, min(self.sel, len(self.rows) - 1))
 
     def current(self):
@@ -401,7 +429,7 @@ class App:
             self.sel = min(max(0, len(self.rows) - 1), self.sel + self.page // 2)
         elif k in ("\x15", curses.KEY_PPAGE):
             self.sel = max(0, self.sel - self.page // 2)
-        elif isinstance(k, str) and k in "1234":
+        elif isinstance(k, str) and k in "12345":
             self.filter = FILTERS[int(k) - 1][0]
             self.sel = self.top = 0
         elif k == "/":
@@ -459,6 +487,8 @@ class App:
             self.add_rewatch(m)
         elif k == "H":
             self.history_modal(m["id"])
+        elif k == "P":
+            self.plan_rewatch(m)
         elif k == "n":
             v = self.ask("Note", m["note"] or "")
             if v is not None:
@@ -641,6 +671,22 @@ class App:
                 self.msg = f"Sorted by: {SORTS[sel][1]}"
                 return
 
+    def plan_rewatch(self, m):
+        if m["status"] != "completed":
+            self.msg = "Only completed movies can be planned for a rewatch (press c first)"
+            return
+        cur = m["rewatch_plan"]
+        v = self.ask("Rewatch when? DD/MM/YYYY, MM/YYYY, YYYY (empty = someday)",
+                     fmt_date(cur) if cur and cur != "someday" else "")
+        if v is None:
+            return
+        plan = parse_plan(v)
+        if plan is False:
+            self.msg = BAD_PLAN
+            return
+        self.store.update(m["id"], rewatch_plan=plan)
+        self.msg = f"Rewatch planned: {fmt_plan(plan)}"
+
     def add_rewatch(self, m):
         if m["status"] != "completed":
             self.msg = "Only completed movies can be rewatched (press c first)"
@@ -654,6 +700,9 @@ class App:
             return
         self.store.add_rewatch(m["id"], d)
         self.msg = f"Rewatch added ({fmt_date(d)})"
+        if m["rewatch_plan"]:
+            self.store.update(m["id"], rewatch_plan=None)      # done, so the plan is cleared
+            self.msg += " · plan cleared"
 
     # ── edit screen ──
     def select(self, movie_id):
@@ -675,7 +724,7 @@ class App:
                 if k in ("\x1b", "q", "e"):
                     return
                 if k in ("j", curses.KEY_DOWN):
-                    self.edit_f = min(4, self.edit_f + 1)
+                    self.edit_f = min(5, self.edit_f + 1)
                 elif k in ("k", curses.KEY_UP):
                     self.edit_f = max(0, self.edit_f - 1)
                 elif self.edit_f == 0 and k in ("h", "l", curses.KEY_LEFT, curses.KEY_RIGHT,
@@ -684,8 +733,8 @@ class App:
                     self.store.set_status(mid, STATUSES[(STATUSES.index(m["status"]) + d) % len(STATUSES)])
                 elif k in ("\n", "\r", curses.KEY_ENTER):
                     self.edit_field(m, self.edit_f)
-                elif k == "x" and self.edit_f in (1, 2, 4):
-                    col = {1: "my_rating", 2: "watched_at", 4: "note"}[self.edit_f]
+                elif k == "x" and self.edit_f in (1, 2, 4, 5):
+                    col = {1: "my_rating", 2: "watched_at", 4: "rewatch_plan", 5: "note"}[self.edit_f]
                     self.store.update(mid, **{col: None})
         finally:
             self.overlay = self.hints = None
@@ -722,6 +771,8 @@ class App:
         elif f == 3:
             self.history_modal(mid)
         elif f == 4:
+            self.plan_rewatch(m)
+        elif f == 5:
             v = self.ask("Note", m["note"] or "")
             if v is not None:
                 self.store.update(mid, note=v or None)
@@ -733,7 +784,7 @@ class App:
         scr, A = self.scr, self.A
         h, w = scr.getmaxyx()
         mw = min(w - 4, 66)
-        room = mw - 2 - 14 - 1
+        room = mw - 2 - 16 - 1
         note = m["note"] or ""
         rw = self.store.rewatches(mid)
         extra = []
@@ -741,8 +792,8 @@ class App:
             extra += textwrap.wrap("Rewatched: " + ", ".join(fmt_date(r["watched_at"]) for r in rw), mw - 6)[:3]
         if len(note) > room:
             extra += textwrap.wrap("Note: " + note, mw - 6)[:5]
-        extra = extra[:max(0, h - 12)]
-        mh = min(h - 2, 10 + len(extra))
+        extra = extra[:max(0, h - 13)]
+        mh = min(h - 2, 11 + len(extra))
         my, mx = (h - mh) // 2, (w - mw) // 2
         title = f"{m['title']} ({m['year'] or '?'})"
         box(scr, my, mx, mh, mw, f" Edit · {fit(title, mw - 12)} ", A["accent"], fill=True)
@@ -755,15 +806,16 @@ class App:
                   ("My rating", fmt_rating(m["my_rating"]) if m["my_rating"] else "–"),
                   ("Watched on", fmt_date(m["watched_at"]) or "–"),
                   ("Rewatched", re_text),
+                  ("Rewatch plan", fmt_plan(m["rewatch_plan"])),
                   ("Note", note.replace("\n", " ") or "–")]
         for i, (label, val) in enumerate(fields):
             y, on = my + 3 + i, i == self.edit_f
-            row = f" {'▸' if on else ' '} {label:<11}{fit(val, room)}"
+            row = f" {'▸' if on else ' '} {label:<13}{fit(val, room)}"
             put(scr, y, mx + 1, row.ljust(mw - 2), A["sel"] if on else 0, mw - 2)
             if i == 0 and not on:
-                put(scr, y, mx + 15, fit(val, room), A[status])
+                put(scr, y, mx + 17, fit(val, room), A[status])
         for i, line in enumerate(extra):
-            put(scr, my + 9 + i, mx + 3, line, A["muted"], mw - 6)
+            put(scr, my + 10 + i, mx + 3, line, A["muted"], mw - 6)
 
     # ── prompts ──
     def ask(self, label, initial=""):
@@ -875,7 +927,7 @@ class App:
         counts = self.store.counts()
         total = sum(counts.values())
         for i, (key, label, icon) in enumerate(FILTERS):
-            n = total if key == "all" else counts.get(key, 0)
+            n = total if key == "all" else (self.store.plan_count() if key == "plan" else counts.get(key, 0))
             left = f" {icon} {label}"
             line = left + str(n).rjust(max(1, w - 2 - len(left) - 1)) + " "
             if key == self.filter:
@@ -884,8 +936,8 @@ class App:
                 attr = self.A.get(key, 0)
             put(self.scr, y + 1 + i, x + 1, line.ljust(w - 2), attr, w - 2)
         avg = self.store.avg_rating()
-        if avg:
-            put(self.scr, y + 6, x + 2, f"avg ★ {avg:.1f}", self.A["muted"], w - 3)
+        if avg and h > 8:
+            put(self.scr, y + 7, x + 2, f"avg ★ {avg:.1f}", self.A["muted"], w - 3)
 
     def draw_list(self, y, x, h, w):
         focused = self.focus == "list" or not self.sw
@@ -900,7 +952,8 @@ class App:
             self.A["muted"], iw)
         if not self.rows:
             put(self.scr, y + 3, x + 3, "Nothing here yet.", self.A["muted"], iw - 3)
-            put(self.scr, y + 4, x + 3, "Press / to search TMDB and add a movie.", self.A["muted"], iw - 3)
+            put(self.scr, y + 4, x + 3, "Press P on a completed movie to plan a rewatch." if self.filter == "plan"
+                else "Press / to search TMDB and add a movie.", self.A["muted"], iw - 3)
             return
         if self.sel < self.top:
             self.top = self.sel
@@ -941,6 +994,8 @@ class App:
         if rw:
             lines += [(l, 0) for l in textwrap.wrap(
                 f"↻ rewatched {len(rw)}× · " + ", ".join(fmt_date(r["watched_at"]) for r in rw), w)]
+        if m["rewatch_plan"]:
+            lines.append((f"rewatch plan: {fmt_plan(m['rewatch_plan'])}", self.A["accent"]))
         if m["overview"]:
             lines += [("", 0)] + [(l, 0) for l in textwrap.wrap(m["overview"], w)]
         if m["note"]:
